@@ -669,15 +669,44 @@ def build_trpg_turn_graph(session: "TRPGSession"):
         if not session.state.messages:
             return {"trace": trace}
         last = session.state.messages[-1]
+        raw_swipes = last.meta.get("swipes")
+        if isinstance(raw_swipes, list) and raw_swipes:
+            prev_swipes = [str(s) for s in raw_swipes]
+        else:
+            prev_swipes = [last.content]
+        raw_swipe_meta = last.meta.get("swipe_meta")
+        if isinstance(raw_swipe_meta, list):
+            prev_swipe_meta = [dict(m) for m in raw_swipe_meta if isinstance(m, dict)]
+        else:
+            prev_swipe_meta = [{"reasoning": str(last.meta.get("reasoning", "") or "")}]
+        while len(prev_swipe_meta) < len(prev_swipes):
+            prev_swipe_meta.append({})
+
         if last.kind == "dm":
             session._save_snapshot()
+            if session.state.turn_snapshots:
+                session.state.turn_snapshots[-1]["message_count"] = max(0, len(session.state.messages) - 1)
+                session.state.turn_snapshots[-1]["replaced_message"] = last.model_dump()
             session.state.messages.pop()
             if (
                 session.state.observable_trace
                 and session.state.observable_trace[-1].step > session.state.round
             ):
                 session.state.observable_trace.pop()
-            gen = session._stream_dm_turn()
+            regen_parsed: Optional[ParsedPlayerInput] = None
+            if last.meta.get("ooc") and last.meta.get("intent") == "ooc_query":
+                regen_parsed = ParsedPlayerInput(
+                    raw_text="",
+                    clean_text="",
+                    intent="ooc_query",
+                    preserve_world_state=True,
+                )
+            gen = session._stream_dm_turn(
+                parsed_input=regen_parsed,
+                prev_swipes=prev_swipes,
+                prev_swipe_meta=prev_swipe_meta,
+                reuse_message_id=last.id,
+            )
             while True:
                 try:
                     _emit(next(gen))
@@ -687,8 +716,16 @@ def build_trpg_turn_graph(session: "TRPGSession"):
             card = session._find_card(last.name)
             if card is not None:
                 session._save_snapshot()
+                if session.state.turn_snapshots:
+                    session.state.turn_snapshots[-1]["message_count"] = max(0, len(session.state.messages) - 1)
+                    session.state.turn_snapshots[-1]["replaced_message"] = last.model_dump()
                 session.state.messages.pop()
-                for ev in session._stream_single_character(card):
+                for ev in session._stream_single_character(
+                    card,
+                    prev_swipes=prev_swipes,
+                    prev_swipe_meta=prev_swipe_meta,
+                    reuse_message_id=last.id,
+                ):
                     _emit(ev)
         return {"trace": trace}
 

@@ -1,9 +1,20 @@
 """结构化世界状态投影器、上下文管理器与上下文检查器。"""
 
 import json
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..assets import format_assets_brief
+from ..humanizer import (
+    DEFAULT_ANTI_SLOP_RULES,
+    HumanizerConfig,
+    ModelCapabilities,
+    RegexScrubEngine,
+    build_prose_steering_block,
+    expand_deterministic_macros,
+    normalize_messages,
+    splice_authors_note_into_history,
+)
 from ..state_policy import visible_variables
 from ..models import ChatMessage, SessionState
 from ..rules import get_ruleset
@@ -86,25 +97,131 @@ def _format_characters_brief(state: SessionState, exclude: str = "") -> str:
     return "\n".join(lines)
 
 
+# -------------------- 拟人化辅助 --------------------
+
+_SCRUB_ENGINE = RegexScrubEngine()
+
+
+def _get_humanizer(state: SessionState) -> HumanizerConfig:
+    """安全读取会话拟人化配置（兼容不含 humanizer 字段的模拟对象）。"""
+    cfg = getattr(state, "humanizer", None)
+    if isinstance(cfg, HumanizerConfig):
+        return cfg
+    return HumanizerConfig(enabled=False)
+
+
+def _compute_idle_minutes(state: SessionState) -> Optional[int]:
+    """根据最后一条消息时间戳估算玩家空闲分钟数。"""
+    messages = getattr(state, "messages", None) or []
+    for msg in reversed(messages):
+        ts = getattr(msg, "timestamp", "")
+        if not ts:
+            continue
+        try:
+            dt = datetime.fromisoformat(str(ts))
+            if dt.tzinfo is not None:
+                now = datetime.now(dt.tzinfo)
+            else:
+                now = datetime.now()
+            diff = int((now - dt).total_seconds() // 60)
+            return max(0, diff)
+        except Exception:
+            continue
+    return None
+
+
+def _format_history_lines(
+    messages: List[ChatMessage],
+    max_chars: int = MAX_HISTORY_CHARS,
+    gm_title: str = "DM",
+    humanizer: Optional[HumanizerConfig] = None,
+    authors_note: str = "",
+    authors_note_depth: int = 3,
+) -> Tuple[str, int, bool]:
+    """格式化历史消息（只读反 AI 腔清洗 + 截断前锚定作者注），绝不修改原始消息。"""
+    scrub_rules: List[Any] = []
+    if humanizer is not None and humanizer.enabled:
+        if humanizer.hygiene.anti_slop_regex_enabled:
+            scrub_rules.extend(DEFAULT_ANTI_SLOP_RULES)
+        if humanizer.hygiene.custom_regex_rules:
+            scrub_rules.extend(humanizer.hygiene.custom_regex_rules)
+
+    total_msgs = len(messages)
+    chron_lines: List[str] = []
+    scrubbed_count = 0
+    for idx, msg in enumerate(messages):
+        depth = total_msgs - 1 - idx
+        content = msg.content
+        if scrub_rules and msg.kind != "system" and content:
+            cleaned = _SCRUB_ENGINE.apply(content, scrub_rules, scope="prompt_only", depth=depth)
+            if cleaned != content:
+                scrubbed_count += 1
+                content = cleaned
+        if msg.kind == "system":
+            line = f"【系统】{content}"
+        elif msg.kind == "dm":
+            line = f"【{gm_title}】{content}"
+        else:
+            line = f"{msg.name}：{content}"
+        chron_lines.append(line)
+
+    note_clean = (authors_note or "").strip()
+    note_idx: Optional[int] = None
+    an_applied = False
+    if note_clean:
+        note_line = f"【作者注】{note_clean}"
+        chron_lines, an_applied = splice_authors_note_into_history(
+            chron_lines,
+            note_line,
+            depth=authors_note_depth,
+        )
+        if an_applied:
+            # 精确定位插入索引，确保后续预算截断不会误删作者注
+            insert_at = max(0, (total_msgs - max(0, int(authors_note_depth)))) if total_msgs else 0
+            if insert_at < len(chron_lines) and chron_lines[insert_at] == note_line:
+                note_idx = insert_at
+            else:
+                note_idx = next(
+                    (i for i in range(len(chron_lines) - 1, -1, -1) if chron_lines[i] == note_line),
+                    None,
+                )
+
+    blocks: List[str] = []
+    total_chars = 0
+    note_kept = False
+    for idx in range(len(chron_lines) - 1, -1, -1):
+        line = chron_lines[idx]
+        if note_idx is not None and idx == note_idx:
+            blocks.append(line)
+            total_chars += len(line)
+            note_kept = True
+            continue
+        if total_chars + len(line) > max_chars:
+            break
+        blocks.append(line)
+        total_chars += len(line)
+
+    if an_applied and note_idx is not None and not note_kept:
+        # 即使历史截断落在作者注之后，仍将其置顶保留，绝不逐出
+        blocks.append(chron_lines[note_idx])
+
+    text = "\n\n".join(reversed(blocks)) if blocks else "（冒险刚刚开始）"
+    return text, scrubbed_count, an_applied
+
+
 def _format_history_text(
     messages: List[ChatMessage],
     max_chars: int = MAX_HISTORY_CHARS,
     gm_title: str = "DM",
+    humanizer: Optional[HumanizerConfig] = None,
 ) -> str:
-    blocks: List[str] = []
-    total = 0
-    for msg in reversed(messages):
-        if msg.kind == "system":
-            line = f"【系统】{msg.content}"
-        elif msg.kind == "dm":
-            line = f"【{gm_title}】{msg.content}"
-        else:
-            line = f"{msg.name}：{msg.content}"
-        if total + len(line) > max_chars:
-            break
-        blocks.append(line)
-        total += len(line)
-    return "\n\n".join(reversed(blocks)) if blocks else "（冒险刚刚开始）"
+    text, _, _ = _format_history_lines(
+        messages,
+        max_chars=max_chars,
+        gm_title=gm_title,
+        humanizer=humanizer,
+    )
+    return text
 
 
 def _recent_messages_slice(state: SessionState) -> List[ChatMessage]:
@@ -274,8 +391,12 @@ class DefaultContextManager(ContextManager):
         self,
         state: SessionState,
         parsed_input: Optional[ParsedPlayerInput] = None,
+        capabilities: Optional[ModelCapabilities] = None,
     ) -> Tuple[List[dict], ContextInspectionReport]:
         ruleset = get_ruleset(state.ruleset)
+        hcfg = _get_humanizer(state)
+        idle_minutes = _compute_idle_minutes(state) if hcfg.enabled else None
+        use_macros = hcfg.enabled and hcfg.memory.enable_deterministic_macros
         world_view = self.world_projector.project(state)
         query_text = parsed_input.clean_text if parsed_input else ""
         if not query_text:
@@ -445,6 +566,50 @@ class DefaultContextManager(ContextManager):
                 source="memory_retriever",
             )
 
+        is_any_ooc = is_readonly_query or intent in ("correction", "ooc")
+
+        # P78：去客服腔文学技法引导（OOC/修正/只读咨询时静默；优先级低于规则/修正/世界状态/近期历史）
+        if hcfg.enabled and not is_any_ooc:
+            steering = build_prose_steering_block(state.ruleset, hcfg)
+            if steering and use_macros:
+                steering = expand_deterministic_macros(
+                    steering,
+                    session_id=state.session_id,
+                    reroll_seed=0,
+                    idle_minutes=idle_minutes,
+                )
+            if steering:
+                _add_sec(
+                    "prose_steering",
+                    "叙事质感引导",
+                    steering,
+                    priority=78,
+                    source="humanizer",
+                )
+
+        # P63：可选回注最近 1 轮 DM 思考摘要（默认关闭，严格脱敏，不泄露角色思考）
+        if (
+            hcfg.enabled
+            and hcfg.hygiene.isolate_reasoning
+            and hcfg.hygiene.reinject_recent_reasoning >= 1
+            and not is_readonly_query
+        ):
+            for prev_msg in reversed(recent_msgs):
+                if prev_msg.kind != "dm":
+                    continue
+                raw_reason = prev_msg.meta.get("reasoning")
+                if isinstance(raw_reason, str) and raw_reason.strip():
+                    snippet = raw_reason.strip()[:300]
+                    _add_sec(
+                        "recent_reasoning",
+                        "上一轮主持人思考摘要",
+                        f"【上一轮主持人思考参考（仅内部连贯用，勿复述给玩家）】\n{snippet}",
+                        priority=63,
+                        redacted=True,
+                        source="humanizer_reasoning",
+                    )
+                    break
+
         # P62：低维可观测量延迟状态轨迹（仅作惯性观测，OOC/转向自动静默，低于世界状态与修正指令）
         if self.trajectory_observer is not None:
             traj_ctx = self.trajectory_observer.format_dm_context(state, parsed_input=parsed_input)
@@ -479,8 +644,32 @@ class DefaultContextManager(ContextManager):
         if bg_blocks:
             _add_sec("campaign_bg", "战役背景与出场角色", "\n\n".join(bg_blocks), priority=60, source="session_state")
 
-        # P80：近期完整消息 + 史后指令（user role）
-        history_str = _format_history_text(recent_msgs, gm_title=ruleset.gm_title)
+        # P80：近期完整消息 + 史后指令（user role；含只读反 AI 腔清洗与截断前浮动作者注）
+        an_note = ""
+        an_depth = int(hcfg.framing.authors_note_depth) if hcfg.enabled else 3
+        an_interval = max(1, int(hcfg.framing.authors_note_interval)) if hcfg.enabled else 1
+        if (
+            hcfg.enabled
+            and not is_readonly_query
+            and hcfg.framing.authors_note.strip()
+            and (an_interval == 1 or state.round % an_interval == 0)
+        ):
+            an_note = hcfg.framing.authors_note.strip()
+            if use_macros:
+                an_note = expand_deterministic_macros(
+                    an_note,
+                    session_id=state.session_id,
+                    reroll_seed=0,
+                    idle_minutes=idle_minutes,
+                )
+
+        history_str, scrubbed_history_count, authors_note_applied = _format_history_lines(
+            recent_msgs,
+            gm_title=ruleset.gm_title,
+            humanizer=hcfg,
+            authors_note=an_note,
+            authors_note_depth=an_depth,
+        )
         extra_hints: List[str] = []
         if world_view.pending_checks_summary:
             extra_hints.append("当前仍有待结算检定：" + "；".join(world_view.pending_checks_summary))
@@ -503,6 +692,17 @@ class DefaultContextManager(ContextManager):
                 "无状态变更则 state_changes/sheet_changes 留空，无需记录则 wiki_notes 留空，"
                 "发起技能检定时 target 必须来自合法技能清单，提供 2-4 条 suggested_actions 供玩家参考。"
             )
+            if hcfg.enabled and hcfg.framing.boundary_nudge.strip():
+                nudge = hcfg.framing.boundary_nudge.strip()
+                if use_macros:
+                    nudge = expand_deterministic_macros(
+                        nudge,
+                        session_id=state.session_id,
+                        reroll_seed=0,
+                        idle_minutes=idle_minutes,
+                    )
+                if nudge:
+                    post_instr += f"\n{nudge}"
         user_content = f"{history_str}{hint_text}\n\n{post_instr}"
         _add_sec("recent_history", "近期完整消息与史后指令", user_content, priority=80, role="user", source="history")
 
@@ -537,6 +737,8 @@ class DefaultContextManager(ContextManager):
             "long_term_memory",
             "observable_trajectory",
             "phase_pacer",
+            "prose_steering",
+            "recent_reasoning",
             "gm_secrets",
             "world_state",
             "ooc_correction",
@@ -545,10 +747,33 @@ class DefaultContextManager(ContextManager):
         sys_parts = [sec_map[k].content for k in sys_order if k in sec_map]
         user_final = sec_map["recent_history"].content if "recent_history" in sec_map else ""
 
-        messages = [
+        messages: List[Dict[str, str]] = [
             {"role": "system", "content": "\n\n".join(sys_parts)},
             {"role": "user", "content": user_final},
         ]
+
+        # 角色序列规范化与能力守卫的末尾预填充
+        caps = capabilities if isinstance(capabilities, ModelCapabilities) else ModelCapabilities()
+        norm_mode = hcfg.framing.role_normalization if hcfg.enabled else "standard"
+        prefill_text = (
+            hcfg.framing.assistant_prefill
+            if (hcfg.enabled and hcfg.framing.allow_assistant_prefill and not is_any_ooc)
+            else ""
+        )
+        messages = normalize_messages(
+            messages,
+            mode=norm_mode,
+            capabilities=caps,
+            prefill=prefill_text,
+        )
+
+        # 更新拟人化上下文遥测（保留 wiki_timed_effects 等既有键）
+        h_report = getattr(state, "last_humanizer_report", None)
+        if isinstance(h_report, dict):
+            h_report["authors_note_applied"] = authors_note_applied
+            h_report["authors_note_depth"] = an_depth if authors_note_applied else 0
+            h_report["role_normalization"] = norm_mode
+            h_report["scrubbed_history_count"] = scrubbed_history_count
 
         warnings = self._run_health_checks(state, world_view, trimmed, total_chars)
         # 粗估中文 token（约 1.5 字符 / token）

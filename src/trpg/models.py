@@ -12,6 +12,8 @@ from pydantic import BaseModel, Field
 
 from writing_assistant import AdversaryClock, AdversaryUpdate, ObservableSnapshot, PhasePacerState, WorldWiki
 
+from .humanizer.config import HumanizerConfig
+
 
 def _short_id() -> str:
     """生成 8 位短 ID。"""
@@ -405,6 +407,15 @@ class SessionState(BaseModel):
     )
     last_validation_report: Dict[str, Any] = Field(
         default_factory=dict, description="最近一次状态变更校验报告"
+    )
+    humanizer: HumanizerConfig = Field(
+        default_factory=HumanizerConfig, description="五层拟人化与反 AI 腔配置"
+    )
+    humanizer_runtime: Dict[str, Any] = Field(
+        default_factory=dict, description="拟人化运行时状态（如 Wiki 粘滞/冷却计时，随撤销自动回滚）"
+    )
+    last_humanizer_report: Dict[str, Any] = Field(
+        default_factory=dict, description="最近一次拟人化质量评估与上下文处理报告"
     )
     adversary_enabled: bool = Field(
         default=True, description="是否启用幕后反派 / 势力耦合时钟演化"

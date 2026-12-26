@@ -3,12 +3,14 @@
 import inspect
 import json
 import random
+import uuid
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from writing_assistant import (
     MAX_ADVERSARY_CLOCKS,
     AdversaryClock,
     DeepSeekClient,
+    WorldWiki,
     WorldWikiAgent,
     seed_adversary_clocks,
 )
@@ -16,6 +18,7 @@ from writing_assistant import (
 from .character_agent import CharacterAgent
 from .dm_agent import DMAgent, split_dm_output
 from .graph import build_trpg_turn_graph, run_trpg_turn, sync_session_phase
+from .humanizer import evaluate_output_quality
 from .models import (
     CampaignPrep,
     CharacterCard,
@@ -66,6 +69,13 @@ def build_wiki_seed_text(
     if persona.description.strip():
         parts.append(f"【玩家角色 {persona.name}】\n{persona.description.strip()}")
     return "\n\n".join(parts)
+
+
+def _pad_swipe_meta(meta_list: Optional[List[Dict[str, Any]]], target_len: int) -> List[Dict[str, Any]]:
+    padded = [dict(m) for m in (meta_list or []) if isinstance(m, dict)]
+    while len(padded) < target_len:
+        padded.append({})
+    return padded[:target_len]
 
 
 def save_turn_snapshot(state: SessionState) -> None:
@@ -173,6 +183,9 @@ class TRPGSession:
         wiki = self.state.wiki
         msg_count = int(snap.get("message_count", len(self.state.messages)))
         kept_messages = list(self.state.messages[: max(0, msg_count)])
+        replaced = snap.get("replaced_message")
+        if isinstance(replaced, dict):
+            kept_messages.append(ChatMessage.model_validate(replaced))
 
         restored = SessionState(**json.loads(snap["state_json"]))
         restored.asset_seq = max(self.state.asset_seq, restored.asset_seq)
@@ -462,23 +475,133 @@ class TRPGSession:
         self,
         messages: Optional[List[Dict[str, str]]] = None,
         parsed_input: Optional[ParsedPlayerInput] = None,
+        prev_swipes: Optional[List[str]] = None,
+        prev_swipe_meta: Optional[List[Dict[str, Any]]] = None,
+        reuse_message_id: Optional[str] = None,
     ) -> Iterator[Dict[str, Any]]:
-        """流式调用 DM 产出旁白消息与候选 SessionPatch（不直接写世界状态）。"""
-        if self._is_any_ooc(parsed_input):
+        """流式调用 DM 产出旁白消息与候选 SessionPatch（含思考链隔离与 Auto-Swipe 质量门）。"""
+        is_ooc = self._is_any_ooc(parsed_input)
+        if is_ooc:
             msg_meta: Dict[str, Any] = {"ooc": True, "intent": parsed_input.intent}  # type: ignore[union-attr]
         else:
             msg_meta = {"present": self._present_characters()}
-        msg = ChatMessage(name="DM", kind="dm", content="", meta=msg_meta)
+        if reuse_message_id:
+            msg = ChatMessage(id=reuse_message_id, name="DM", kind="dm", content="", meta=msg_meta)
+        else:
+            msg = ChatMessage(name="DM", kind="dm", content="", meta=msg_meta)
         yield {"type": "message_start", "id": msg.id, "name": msg.name, "kind": msg.kind}
-        patch: Optional[SessionPatch] = None
-        for kind, payload in self.dm.narrate_stream(self.state, messages=messages):
-            if kind == "token":
+
+        # 1. 首稿实时流式输出
+        first_patch: Optional[SessionPatch] = None
+        reasoning_buf: List[str] = []
+        for kind, payload in self.dm.narrate_stream(self.state, messages=messages, is_ooc=is_ooc):
+            if kind == "reasoning":
+                reasoning_buf.append(payload)
+                yield {"type": "reasoning", "id": msg.id, "text": payload}
+            elif kind == "token":
                 yield {"type": "token", "id": msg.id, "text": payload}
             elif kind == "patch":
-                patch = payload
-        if patch is None:
-            patch = SessionPatch(narration="（DM 陷入了沉思……）")
+                first_patch = payload
+        if first_patch is None:
+            first_patch = SessionPatch(narration="（DM 陷入了沉思……）")
+        first_reasoning = "".join(reasoning_buf).strip() or getattr(self.dm, "last_reasoning", "")
+        first_steps = list(getattr(self.dm, "last_sanitized_steps", []))
+
+        # 2. 质量评估与可选 Auto-Swipe 重抽（仅限非 OOC 回合）
+        hcfg = getattr(self.state, "humanizer", None)
+        h_enabled = bool(hcfg is not None and getattr(hcfg, "enabled", False))
+        first_qrep = evaluate_output_quality(first_patch.narration, hcfg, is_ooc=is_ooc) if hcfg is not None else None
+        attempts: List[Dict[str, Any]] = [
+            {
+                "patch": first_patch,
+                "reasoning": first_reasoning,
+                "quality": first_qrep,
+                "steps": first_steps,
+            }
+        ]
+
+        auto_swipe_on = bool(
+            h_enabled
+            and not is_ooc
+            and hcfg.cowriting.auto_swipe_enabled
+            and hcfg.cowriting.auto_swipe_max_retries > 0
+        )
+        if auto_swipe_on and first_qrep is not None and not first_qrep.passed:
+            for _ in range(int(hcfg.cowriting.auto_swipe_max_retries)):
+                retry_patch: Optional[SessionPatch] = None
+                retry_reasoning_buf: List[str] = []
+                for kind, payload in self.dm.narrate_stream(self.state, messages=messages, is_ooc=False):
+                    if kind == "reasoning":
+                        retry_reasoning_buf.append(payload)
+                    elif kind == "patch":
+                        retry_patch = payload
+                if retry_patch is None:
+                    continue
+                retry_reasoning = "".join(retry_reasoning_buf).strip() or getattr(self.dm, "last_reasoning", "")
+                retry_steps = list(getattr(self.dm, "last_sanitized_steps", []))
+                retry_qrep = evaluate_output_quality(retry_patch.narration, hcfg, is_ooc=False)
+                attempts.append(
+                    {
+                        "patch": retry_patch,
+                        "reasoning": retry_reasoning,
+                        "quality": retry_qrep,
+                        "steps": retry_steps,
+                    }
+                )
+                if retry_qrep.passed:
+                    break
+
+        best_local_idx = 0
+        if len(attempts) > 1:
+            best_local_idx = max(
+                range(len(attempts)),
+                key=lambda i: (
+                    1 if (attempts[i]["quality"] is not None and attempts[i]["quality"].passed) else 0,
+                    attempts[i]["quality"].score if attempts[i]["quality"] is not None else 0.0,
+                ),
+            )
+        chosen = attempts[best_local_idx]
+        patch = chosen["patch"]
         msg.content = patch.narration
+        if chosen["reasoning"]:
+            msg.meta["reasoning"] = chosen["reasoning"]
+
+        enable_swipes = bool(prev_swipes) or (hcfg is not None and hcfg.cowriting.enable_swipes)
+        if enable_swipes:
+            new_swipes = [a["patch"].narration for a in attempts]
+            new_swipe_meta = [
+                {
+                    "reasoning": a["reasoning"],
+                    "quality": a["quality"].model_dump() if a["quality"] is not None else None,
+                    "sanitized_steps": a["steps"],
+                }
+                for a in attempts
+            ]
+            if prev_swipes:
+                swipes = [str(s) for s in prev_swipes] + new_swipes
+                swipe_meta = _pad_swipe_meta(prev_swipe_meta, len(prev_swipes)) + new_swipe_meta
+                swipe_index = len(prev_swipes) + best_local_idx
+            else:
+                swipes = new_swipes
+                swipe_meta = new_swipe_meta
+                swipe_index = best_local_idx
+            msg.meta["swipes"] = swipes
+            msg.meta["swipe_index"] = swipe_index
+            msg.meta["swipe_meta"] = swipe_meta
+
+        chosen_q_dict = chosen["quality"].model_dump() if chosen["quality"] is not None else None
+        msg.meta["humanizer"] = {
+            "quality": chosen_q_dict,
+            "auto_swipe_attempts": len(attempts),
+            "sanitized_steps": chosen["steps"],
+        }
+        h_report = getattr(self.state, "last_humanizer_report", None)
+        if isinstance(h_report, dict):
+            h_report["quality"] = chosen_q_dict
+            h_report["auto_swipe_attempts"] = len(attempts)
+            h_report["sanitized_steps"] = chosen["steps"]
+            h_report["has_reasoning"] = bool(chosen["reasoning"])
+
         self.state.messages.append(msg)
         yield {"type": "message", "message": msg.model_dump()}
         return patch
@@ -487,6 +610,9 @@ class TRPGSession:
         self,
         messages: Optional[List[Dict[str, str]]] = None,
         parsed_input: Optional[ParsedPlayerInput] = None,
+        prev_swipes: Optional[List[str]] = None,
+        prev_swipe_meta: Optional[List[Dict[str, Any]]] = None,
+        reuse_message_id: Optional[str] = None,
     ) -> Iterator[Dict[str, Any]]:
         """兼容封装：装配上下文 -> 流式 DM -> 状态变更校验与写入。"""
         prompt_msgs = messages
@@ -494,7 +620,13 @@ class TRPGSession:
             prompt_msgs, report = self._assemble_dm_context(parsed_input=parsed_input)
             yield {"type": "context_inspected", "report": report.to_public_dict()}
         patch: Optional[SessionPatch] = None
-        gen = self._stream_dm_raw(messages=prompt_msgs, parsed_input=parsed_input)
+        gen = self._stream_dm_raw(
+            messages=prompt_msgs,
+            parsed_input=parsed_input,
+            prev_swipes=prev_swipes,
+            prev_swipe_meta=prev_swipe_meta,
+            reuse_message_id=reuse_message_id,
+        )
         while True:
             try:
                 yield next(gen)
@@ -558,21 +690,62 @@ class TRPGSession:
         return False
 
     # -------------------- 同伴流式发言 --------------------
-    def _stream_single_character(self, card: CharacterCard) -> Iterator[Dict[str, Any]]:
-        msg = ChatMessage(
-            name=card.name,
-            kind="character",
-            content="",
-            meta={"present": self._present_characters()},
-        )
+    def _stream_single_character(
+        self,
+        card: CharacterCard,
+        prev_swipes: Optional[List[str]] = None,
+        prev_swipe_meta: Optional[List[Dict[str, Any]]] = None,
+        reuse_message_id: Optional[str] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        msg_meta: Dict[str, Any] = {"present": self._present_characters()}
+        if reuse_message_id:
+            msg = ChatMessage(
+                id=reuse_message_id,
+                name=card.name,
+                kind="character",
+                content="",
+                meta=msg_meta,
+            )
+        else:
+            msg = ChatMessage(
+                name=card.name,
+                kind="character",
+                content="",
+                meta=msg_meta,
+            )
         yield {"type": "message_start", "id": msg.id, "name": msg.name, "kind": msg.kind}
         final_text = ""
+        reasoning_buf: List[str] = []
         for kind, payload in self.character_agent.act_stream(self.state, card):
-            if kind == "token":
+            if kind == "reasoning":
+                reasoning_buf.append(payload)
+                yield {"type": "reasoning", "id": msg.id, "text": payload}
+            elif kind == "token":
                 yield {"type": "token", "id": msg.id, "text": payload}
             elif kind == "text":
                 final_text = payload
         msg.content = final_text
+        reasoning_text = "".join(reasoning_buf).strip() or getattr(self.character_agent, "last_reasoning", "")
+        if reasoning_text:
+            msg.meta["reasoning"] = reasoning_text
+
+        hcfg = getattr(self.state, "humanizer", None)
+        enable_swipes = bool(prev_swipes) or (hcfg is not None and hcfg.cowriting.enable_swipes)
+        if enable_swipes:
+            new_meta_entry = {
+                "reasoning": reasoning_text,
+                "sanitized_steps": list(getattr(self.character_agent, "last_sanitized_steps", [])),
+            }
+            if prev_swipes:
+                swipes = [str(s) for s in prev_swipes] + [final_text]
+                swipe_meta = _pad_swipe_meta(prev_swipe_meta, len(prev_swipes)) + [new_meta_entry]
+            else:
+                swipes = [final_text]
+                swipe_meta = [new_meta_entry]
+            msg.meta["swipes"] = swipes
+            msg.meta["swipe_index"] = len(swipes) - 1
+            msg.meta["swipe_meta"] = swipe_meta
+
         self.state.messages.append(msg)
         yield {"type": "message", "message": msg.model_dump()}
 
@@ -737,8 +910,70 @@ class TRPGSession:
         return msgs[0] if msgs else None
 
     def regenerate_last(self) -> List[ChatMessage]:
-        """重说上一条：删除末尾的 DM/角色消息后按类型重生成。"""
+        """重说上一条：保留既有候选（swipes）并追加新生成回复为最新候选。"""
         return self._consume_messages(self.play({"type": "regenerate"}))
+
+    # -------------------- 候选切换与时间线分支 --------------------
+    def switch_swipe(self, message_id: str, index: int) -> Optional[ChatMessage]:
+        """切换指定消息的候选回复（swipe），同步更新正文与思考摘要。"""
+        target = next((m for m in self.state.messages if m.id == message_id), None)
+        if target is None:
+            return None
+        swipes = target.meta.get("swipes")
+        if not isinstance(swipes, list) or not (0 <= index < len(swipes)):
+            return None
+        target.content = str(swipes[index])
+        target.meta["swipe_index"] = index
+        swipe_meta = target.meta.get("swipe_meta")
+        if isinstance(swipe_meta, list) and index < len(swipe_meta) and isinstance(swipe_meta[index], dict):
+            reason = str(swipe_meta[index].get("reasoning", "") or "")
+            if reason:
+                target.meta["reasoning"] = reason
+            else:
+                target.meta.pop("reasoning", None)
+        return target
+
+    def branch_from_message(
+        self,
+        message_id: str,
+        swipe_index: Optional[int] = None,
+        title: Optional[str] = None,
+    ) -> SessionState:
+        """从指定消息节点深拷贝创建独立时间线分支 SessionState。"""
+        idx = next((i for i, m in enumerate(self.state.messages) if m.id == message_id), None)
+        if idx is None:
+            raise ValueError(f"未找到消息：{message_id}")
+
+        cloned = SessionState.model_validate_json(
+            self.state.model_dump_json(exclude={"turn_snapshots"})
+        )
+        cloned.session_id = uuid.uuid4().hex[:8]
+        cloned.turn_snapshots = []
+        cloned.messages = [m.model_copy(deep=True) for m in self.state.messages[: idx + 1]]
+
+        if swipe_index is not None:
+            target = cloned.messages[-1]
+            swipes = target.meta.get("swipes")
+            if not isinstance(swipes, list) or not (0 <= swipe_index < len(swipes)):
+                raise ValueError(f"无效的候选索引：{swipe_index}")
+            target.content = str(swipes[swipe_index])
+            target.meta["swipe_index"] = swipe_index
+            swipe_meta = target.meta.get("swipe_meta")
+            if isinstance(swipe_meta, list) and swipe_index < len(swipe_meta) and isinstance(swipe_meta[swipe_index], dict):
+                reason = str(swipe_meta[swipe_index].get("reasoning", "") or "")
+                if reason:
+                    target.meta["reasoning"] = reason
+                else:
+                    target.meta.pop("reasoning", None)
+
+        if self.state.wiki is not None:
+            cloned.wiki = WorldWiki.from_dict(self.state.wiki.to_dict())
+        else:
+            cloned.wiki = None
+
+        cloned.summary_upto = max(0, min(cloned.summary_upto, len(cloned.messages)))
+        cloned.title = (title or "").strip() or f"{self.state.title}（分支）"
+        return cloned
 
     # -------------------- 发言调度（借鉴 SillyTavern 群聊策略） --------------------
     def _find_card(self, name: str) -> Optional[CharacterCard]:

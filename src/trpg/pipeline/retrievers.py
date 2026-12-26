@@ -3,6 +3,7 @@
 import re
 from typing import Any, Dict, Iterator, List, Set
 
+from ..humanizer import apply_wiki_timed_effects, filter_protected_memories
 from ..models import MemoryEntry, SessionPatch, SessionState
 from .interfaces import (
     DynamicWikiRetriever,
@@ -186,10 +187,18 @@ class KeywordDynamicWikiRetriever(DynamicWikiRetriever):
             reverse=True,
         )
 
+        hcfg = getattr(state, "humanizer", None)
+        use_timed = bool(
+            hcfg is not None
+            and getattr(hcfg, "enabled", False)
+            and hcfg.memory.wiki_timed_effects
+        )
+        candidate_limit = max(top_k * 2, top_k + 4) if use_timed else top_k
+
         results: List[RetrievedWikiSnippet] = []
         used_chars = 0
         for page in final_ranked:
-            if len(results) >= top_k:
+            if len(results) >= candidate_limit:
                 break
             pid = page.normalized_id()
             sc = round(scores.get(pid, 0.0), 2)
@@ -200,7 +209,7 @@ class KeywordDynamicWikiRetriever(DynamicWikiRetriever):
             if len(snippet) > 420:
                 snippet = snippet[:420] + "……"
             cost = len(page.title) + len(snippet) + 20
-            if results and used_chars + cost > max_chars:
+            if not use_timed and results and used_chars + cost > max_chars:
                 continue
             results.append(
                 RetrievedWikiSnippet(
@@ -213,6 +222,19 @@ class KeywordDynamicWikiRetriever(DynamicWikiRetriever):
                 )
             )
             used_chars += cost
+
+        if use_timed:
+            results, effect_tags = apply_wiki_timed_effects(
+                state,
+                results,
+                current_round=state.round,
+                top_k=top_k,
+                max_chars=max_chars,
+                query=query,
+            )
+            report = getattr(state, "last_humanizer_report", None)
+            if isinstance(report, dict):
+                report["wiki_timed_effects"] = effect_tags
         return results
 
 
@@ -298,6 +320,28 @@ class KeywordLongTermMemoryRetriever(LongTermMemoryRetriever):
                 )
 
         candidates.sort(key=lambda r: r.score, reverse=True)
+        hcfg = getattr(state, "humanizer", None)
+        if hcfg is not None and getattr(hcfg, "enabled", False):
+            # 过滤近期受保护消息的冗余项，返回列表按相关度升序排列
+            protected = filter_protected_memories(
+                state,
+                candidates,
+                protect_recent=hcfg.memory.protect_recent_messages,
+            )
+            # 从高分端（列表末尾）挑选预算内的 top_k 条，并保持升序以利近因利用
+            picked_rev: List[RetrievedMemory] = []
+            used_chars = 0
+            for item in reversed(protected):
+                if len(picked_rev) >= top_k:
+                    break
+                cost = len(item.content) + 12
+                if picked_rev and used_chars + cost > max_chars:
+                    continue
+                picked_rev.append(item)
+                used_chars += cost
+            picked_rev.reverse()
+            return picked_rev
+
         selected: List[RetrievedMemory] = []
         used_chars = 0
         for item in candidates:

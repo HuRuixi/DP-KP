@@ -13,6 +13,7 @@ from typing import List, Optional
 
 from writing_assistant import WorldWiki
 
+from .humanizer import HumanizerConfig, expand_deterministic_macros
 from .models import CharacterCard, ChatMessage, SessionState
 from .pipeline.adversary import DefaultAdversaryController
 from .pipeline.context_manager import (
@@ -21,6 +22,9 @@ from .pipeline.context_manager import (
     STATE_MARKER,
     DefaultContextManager,
     DefaultWorldStateProjector,
+    _compute_idle_minutes,
+    _format_history_lines,
+    _get_humanizer,
 )
 from .pipeline.interfaces import ContextManager, ParsedPlayerInput
 from .pipeline.retrievers import (
@@ -154,22 +158,20 @@ def _history_text(
     messages: List[ChatMessage],
     max_chars: int = MAX_HISTORY_CHARS,
     gm_title: str = "DM",
+    humanizer: Optional[HumanizerConfig] = None,
+    authors_note: str = "",
+    authors_note_depth: int = 3,
 ) -> str:
-    """对话历史（保新弃旧）；system 消息以【系统】标注。"""
-    blocks: List[str] = []
-    total = 0
-    for msg in reversed(messages):
-        if msg.kind == "system":
-            line = f"【系统】{msg.content}"
-        elif msg.kind == "dm":
-            line = f"【{gm_title}】{msg.content}"
-        else:
-            line = f"{msg.name}：{msg.content}"
-        if total + len(line) > max_chars:
-            break
-        blocks.append(line)
-        total += len(line)
-    return "\n\n".join(reversed(blocks)) if blocks else "（冒险刚刚开始）"
+    """对话历史（保新弃旧；支持只读反 AI 腔清洗与截断前作者注锚定）。"""
+    text, _, _ = _format_history_lines(
+        messages,
+        max_chars=max_chars,
+        gm_title=gm_title,
+        humanizer=humanizer,
+        authors_note=authors_note,
+        authors_note_depth=authors_note_depth,
+    )
+    return text
 
 
 def _substitute(text: str, char_name: str, user_name: str) -> str:
@@ -331,12 +333,67 @@ def build_character_messages(state: SessionState, card: CharacterCard) -> List[d
     if examples:
         parts.append(f"【发言示例】\n{examples}")
 
+    hcfg = _get_humanizer(state)
+    idle_minutes = _compute_idle_minutes(state) if hcfg.enabled else None
+    use_macros = hcfg.enabled and hcfg.memory.enable_deterministic_macros
+
     filtered_history = filter_messages_for_character(_recent_messages(state), card.name, state=state)
-    user_content = _history_text(filtered_history)
+
+    # 可选回注仅属于本角色自己的最近 1 轮思考摘要（严禁泄漏他人或 DM 思考）
+    if (
+        hcfg.enabled
+        and hcfg.hygiene.isolate_reasoning
+        and hcfg.hygiene.reinject_recent_reasoning >= 1
+    ):
+        for prev_msg in reversed(filtered_history):
+            if prev_msg.kind == "character" and prev_msg.name == card.name:
+                raw_reason = prev_msg.meta.get("reasoning")
+                if isinstance(raw_reason, str) and raw_reason.strip():
+                    parts.append(f"【{card.name} 上一轮内心思考参考】\n{raw_reason.strip()[:260]}")
+                    break
+
+    an_note = ""
+    an_interval = max(1, int(hcfg.framing.authors_note_interval)) if hcfg.enabled else 1
+    if (
+        hcfg.enabled
+        and hcfg.framing.authors_note.strip()
+        and (an_interval == 1 or state.round % an_interval == 0)
+    ):
+        an_note = hcfg.framing.authors_note.strip()
+        if use_macros:
+            an_note = expand_deterministic_macros(
+                an_note,
+                session_id=state.session_id,
+                reroll_seed=0,
+                idle_minutes=idle_minutes,
+            )
+
+    user_content = _history_text(
+        filtered_history,
+        humanizer=hcfg,
+        authors_note=an_note,
+        authors_note_depth=hcfg.framing.authors_note_depth,
+    )
     if card.depth_prompt.strip():
-        user_content += f"\n\n【{card.name} 角色注】{_substitute(card.depth_prompt.strip(), card.name, user_name)}"
+        depth_text = _substitute(card.depth_prompt.strip(), card.name, user_name)
+        if use_macros:
+            depth_text = expand_deterministic_macros(
+                depth_text,
+                session_id=state.session_id,
+                reroll_seed=0,
+                idle_minutes=idle_minutes,
+            )
+        user_content += f"\n\n【{card.name} 角色注】{depth_text}"
     if card.post_history_instructions.strip():
-        user_content += f"\n\n【史后指令】{card.post_history_instructions.strip()}"
+        post_text = card.post_history_instructions.strip()
+        if use_macros:
+            post_text = expand_deterministic_macros(
+                post_text,
+                session_id=state.session_id,
+                reroll_seed=0,
+                idle_minutes=idle_minutes,
+            )
+        user_content += f"\n\n【史后指令】{post_text}"
     # 防串戏 nudge（借鉴 SillyTavern 群聊 group nudge）
     user_content += (
         f"\n\n[Write the next reply only as {card.name}] "

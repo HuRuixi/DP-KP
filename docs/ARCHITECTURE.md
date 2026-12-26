@@ -15,6 +15,11 @@ DM-KP 使用 FastAPI、React 和 Python Pydantic。LangGraph 控制回合阶段�
 
 | 模块 | 负责 | 不负责 |
 |---|---|---|
+| humanizer/config.py | 五层配置模型、4 套中文预设与模型能力嗅探 | LLM 网络调用 |
+| humanizer/sampler.py | 采样参数构建、词项偏置、思考流剥离与不支持参数单次降级重试 | 存档写入 |
+| humanizer/framing.py | 去客服腔引导、确定性宏、作者注按深度插入与角色序列规范化 | 规则数值结算 |
+| humanizer/memory_effects.py | Wiki 粘滞/冷却定时效应（含撤销回滚）与近期记忆去重保护 | 资产变更 |
+| humanizer/hygiene.py | 历史正则清洗、残缺停用词裁切、防越权截断、句尾修剪、Markdown 清理与质量评估 | 直接改写 `<<<STATE>>>` JSON |
 | asset_identity.py | 人物标识、归属解析、显示名同步 | 规则修正 |
 | assets.py | 编号、查询、命令、位置链、审计与加成 | 全局 NPC 日程 |
 | state_policy.py | 模组变量及受保护键 | 资产权威写入 |

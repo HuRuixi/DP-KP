@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import {
+  branchFromMessage,
   controlSessionAdversaryClock,
   controlSessionPacer,
   getSession,
@@ -8,6 +9,7 @@ import {
   resetSessionTrajectory,
   rollDice,
   streamTurn,
+  switchMessageSwipe,
   undoSession,
 } from '../api/client'
 import type {
@@ -20,12 +22,14 @@ import type {
   SessionPatchRequest,
   TurnAction,
 } from '../api/types'
+import { SmoothTokenQueue } from '../lib/smoothStream'
 
 export interface StreamingBubble {
   id: string
   name: string
   kind: MessageKind
   content: string
+  reasoning?: string
 }
 
 interface TabletopStore {
@@ -51,12 +55,43 @@ interface TabletopStore {
   controlClock: (clockId: string, action: 'pause' | 'resume' | 'rewind' | 'advance' | 'resolve') => Promise<void>
   controlPacer: (action: 'enable' | 'disable' | 'adjust' | 'set' | 'reset', opts?: { delta?: number; value?: number | null }) => Promise<void>
   resetTrajectory: () => Promise<void>
+  switchSwipe: (messageId: string, index: number) => Promise<void>
+  branchSession: (messageId: string, swipeIndex?: number, title?: string) => Promise<string | null>
+  refreshSessionState: () => Promise<void>
+  applyHumanizerState: (nextState: PublicSessionState) => void
   clearError: () => void
   clearNotice: () => void
   clearWikiBadge: () => void
 }
 
 let activeController: AbortController | null = null
+const activeTokenQueues = new Map<string, SmoothTokenQueue>()
+
+function flushAllTokenQueues(): void {
+  for (const queue of activeTokenQueues.values()) {
+    queue.flush()
+  }
+  activeTokenQueues.clear()
+}
+
+function flushTokenQueue(id?: string): void {
+  if (!id) {
+    flushAllTokenQueues()
+    return
+  }
+  const queue = activeTokenQueues.get(id)
+  if (queue) {
+    queue.flush()
+    activeTokenQueues.delete(id)
+  }
+}
+
+function cancelAllTokenQueues(): void {
+  for (const queue of activeTokenQueues.values()) {
+    queue.cancel()
+  }
+  activeTokenQueues.clear()
+}
 
 export const useTabletopStore = create<TabletopStore>((set, get) => ({
   sessionId: null,
@@ -73,6 +108,7 @@ export const useTabletopStore = create<TabletopStore>((set, get) => ({
   inspector: null,
 
   loadSession: async (sessionId: string) => {
+    cancelAllTokenQueues()
     if (activeController) {
       activeController.abort()
       activeController = null
@@ -129,6 +165,26 @@ export const useTabletopStore = create<TabletopStore>((set, get) => ({
       notice: null,
     })
 
+    const appendBubbleToken = (id: string, delta: string) => {
+      if (!delta) return
+      set((s) => {
+        const exists = s.streaming.some((b) => b.id === id)
+        if (!exists) {
+          return {
+            streaming: [
+              ...s.streaming,
+              { id, name: 'DM', kind: 'dm', content: delta },
+            ],
+          }
+        }
+        return {
+          streaming: s.streaming.map((b) =>
+            b.id === id ? { ...b, content: b.content + delta } : b,
+          ),
+        }
+      })
+    }
+
     const handleEvent = (ev: SSEEvent) => {
       switch (ev.type) {
         case 'message_start':
@@ -136,29 +192,50 @@ export const useTabletopStore = create<TabletopStore>((set, get) => ({
             progressText: '',
             streaming: [
               ...s.streaming.filter((b) => b.id !== ev.id),
-              { id: ev.id, name: ev.name, kind: ev.kind, content: '' },
+              { id: ev.id, name: ev.name, kind: ev.kind, content: '', reasoning: '' },
             ],
           }))
           break
-        case 'token':
+        case 'reasoning':
           set((s) => {
             const exists = s.streaming.some((b) => b.id === ev.id)
             if (!exists) {
               return {
                 streaming: [
                   ...s.streaming,
-                  { id: ev.id, name: 'DM', kind: 'dm', content: ev.text },
+                  { id: ev.id, name: 'DM', kind: 'dm', content: '', reasoning: ev.text },
                 ],
               }
             }
             return {
               streaming: s.streaming.map((b) =>
-                b.id === ev.id ? { ...b, content: b.content + ev.text } : b,
+                b.id === ev.id ? { ...b, reasoning: (b.reasoning ?? '') + ev.text } : b,
               ),
             }
           })
           break
+        case 'token': {
+          const st = get().state
+          const smoothEnabled =
+            st?.humanizer?.enabled !== false &&
+            st?.humanizer?.cowriting?.smooth_streaming !== false
+          if (smoothEnabled) {
+            const speedMs = st?.humanizer?.cowriting?.smooth_streaming_speed_ms ?? 18
+            let queue = activeTokenQueues.get(ev.id)
+            if (!queue) {
+              queue = new SmoothTokenQueue((chunk) => appendBubbleToken(ev.id, chunk), speedMs)
+              activeTokenQueues.set(ev.id, queue)
+            } else {
+              queue.setSpeed(speedMs)
+            }
+            queue.enqueue(ev.text)
+          } else {
+            appendBubbleToken(ev.id, ev.text)
+          }
+          break
+        }
         case 'message':
+          flushTokenQueue(ev.message.id)
           set((s) => {
             const msgId = ev.message.id
             const nextStreaming = msgId
@@ -170,7 +247,9 @@ export const useTabletopStore = create<TabletopStore>((set, get) => ({
             const dup = msgId && s.messages.some((m) => m.id === msgId)
             return {
               streaming: nextStreaming,
-              messages: dup ? s.messages : [...s.messages, ev.message],
+              messages: dup
+                ? s.messages.map((m) => (m.id === msgId ? ev.message : m))
+                : [...s.messages, ev.message],
             }
           })
           break
@@ -230,9 +309,11 @@ export const useTabletopStore = create<TabletopStore>((set, get) => ({
           })
           break
         case 'error':
+          flushAllTokenQueues()
           set({ error: ev.message })
           break
         case 'done':
+          flushAllTokenQueues()
           break
       }
     }
@@ -240,10 +321,12 @@ export const useTabletopStore = create<TabletopStore>((set, get) => ({
     try {
       await streamTurn(sessionId, action, handleEvent, controller.signal)
     } catch (err) {
+      flushAllTokenQueues()
       if ((err as { name?: string })?.name !== 'AbortError') {
         set({ error: err instanceof Error ? err.message : '流式请求中断' })
       }
     } finally {
+      flushAllTokenQueues()
       if (activeController === controller) {
         activeController = null
       }
@@ -360,6 +443,53 @@ export const useTabletopStore = create<TabletopStore>((set, get) => ({
     } catch (err) {
       set({ error: err instanceof Error ? err.message : '重置状态轨迹失败' })
     }
+  },
+
+  switchSwipe: async (messageId: string, index: number) => {
+    const { sessionId, isStreaming } = get()
+    if (!sessionId || isStreaming) return
+    set({ error: null })
+    try {
+      const res = await switchMessageSwipe(sessionId, messageId, index)
+      set((s) => ({
+        state: res.state,
+        messages: s.messages.map((m) => (m.id === messageId ? res.message : m)),
+      }))
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : '切换备选回复失败' })
+    }
+  },
+
+  branchSession: async (messageId: string, swipeIndex?: number, title?: string) => {
+    const { sessionId, isStreaming } = get()
+    if (!sessionId || isStreaming) return null
+    set({ error: null })
+    try {
+      const res = await branchFromMessage(sessionId, {
+        message_id: messageId,
+        swipe_index: swipeIndex,
+        title,
+      })
+      return res.session_id
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : '创建分支会话失败' })
+      return null
+    }
+  },
+
+  refreshSessionState: async () => {
+    const { sessionId } = get()
+    if (!sessionId) return
+    try {
+      const detail = await getSession(sessionId)
+      set({ state: detail.state, messages: detail.messages ?? [] })
+    } catch {
+      // 忽略静默刷新失败
+    }
+  },
+
+  applyHumanizerState: (nextState: PublicSessionState) => {
+    set({ state: nextState })
   },
 
   clearError: () => set({ error: null }),

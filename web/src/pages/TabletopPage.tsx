@@ -17,6 +17,7 @@ import type {
 } from '../api/types'
 import { AssetManager, locationText } from '../components/AssetManager'
 import { CheckCard } from '../components/CheckCard'
+import { HumanizerPanel } from '../components/HumanizerPanel'
 import { Markdown } from '../components/Markdown'
 import { SheetView } from '../components/SheetEditor'
 import { WikiDrawer } from '../components/WikiDrawer'
@@ -37,6 +38,49 @@ function extractCheckResult(msg: ChatMessage): CheckResult | null {
   const c = raw as Partial<CheckResult>
   if (!c.request || !Array.isArray(c.rolls) || typeof c.total !== 'number') return null
   return c as CheckResult
+}
+
+function extractReasoning(msg: ChatMessage): string {
+  const raw = msg.meta?.reasoning
+  return typeof raw === 'string' ? raw.trim() : ''
+}
+
+function extractSwipes(msg: ChatMessage): { swipes: string[]; index: number } {
+  const raw = msg.meta?.swipes
+  const swipes = Array.isArray(raw) ? raw.map((item) => String(item)) : []
+  const idxRaw = msg.meta?.swipe_index
+  const index =
+    typeof idxRaw === 'number' && idxRaw >= 0 && idxRaw < swipes.length ? idxRaw : 0
+  return { swipes, index }
+}
+
+interface MessageQualityMeta {
+  score?: number
+  passed?: boolean
+  retries?: number
+  slopHits?: string[]
+  reason?: string
+}
+
+function extractMessageQuality(msg: ChatMessage): MessageQualityMeta | null {
+  const hz = msg.meta?.humanizer
+  if (!hz || typeof hz !== 'object') return null
+  const hzObj = hz as Record<string, unknown>
+  const q = hzObj.quality
+  if (!q || typeof q !== 'object') return null
+  const qObj = q as Record<string, unknown>
+  const retries =
+    typeof hzObj.auto_swipe_attempts === 'number' ? hzObj.auto_swipe_attempts : undefined
+  const score = typeof qObj.score === 'number' ? qObj.score : undefined
+  const passed = typeof qObj.passed === 'boolean' ? qObj.passed : undefined
+  const slopHits = Array.isArray(qObj.slop_hits)
+    ? qObj.slop_hits.map((s) => String(s))
+    : undefined
+  const reason = typeof qObj.reason === 'string' ? qObj.reason : undefined
+  if (score === undefined && retries === undefined && (!slopHits || slopHits.length === 0)) {
+    return null
+  }
+  return { score, passed, retries, slopHits, reason }
 }
 
 export default function TabletopPage() {
@@ -65,6 +109,9 @@ export default function TabletopPage() {
     controlClock,
     controlPacer,
     resetTrajectory,
+    switchSwipe,
+    branchSession,
+    applyHumanizerState,
     clearError,
     clearNotice,
     clearWikiBadge,
@@ -72,7 +119,8 @@ export default function TabletopPage() {
 
   const [input, setInput] = useState('')
   const [oocMode, setOocMode] = useState(false)
-  const [sideTab, setSideTab] = useState<'sheet' | 'party' | 'summary' | 'terminal' | 'inspector'>('sheet')
+  const [sideTab, setSideTab] = useState<'sheet' | 'party' | 'summary' | 'terminal' | 'inspector' | 'humanizer'>('sheet')
+  const [branchingId, setBranchingId] = useState<string | null>(null)
   const [wikiOpen, setWikiOpen] = useState(false)
   const [mobileSideOpen, setMobileSideOpen] = useState(false)
   const [customDice, setCustomDice] = useState('1d20+3')
@@ -243,6 +291,19 @@ export default function TabletopPage() {
     const cleaned = notation.trim()
     if (!cleaned) return
     freeRoll(cleaned)
+  }
+
+  const handleBranch = async (messageId: string, swipeIndex?: number) => {
+    if (isStreaming || branchingId) return
+    setBranchingId(messageId)
+    try {
+      const newId = await branchSession(messageId, swipeIndex)
+      if (newId) {
+        navigate(`/play/${encodeURIComponent(newId)}`)
+      }
+    } finally {
+      setBranchingId(null)
+    }
   }
 
   if (isLoading && !state) {
@@ -431,21 +492,88 @@ export default function TabletopPage() {
               }
 
               if (msg.kind === 'dm') {
+                const reasoning = extractReasoning(msg)
+                const { swipes, index: swipeIdx } = extractSwipes(msg)
+                const quality = extractMessageQuality(msg)
                 return (
                   <article key={key} className="msg msg-dm">
                     <div className="msg-speaker">
                       <span className="msg-speaker-name">{msg.name || gmTitle}</span>
                       <span>{gmTitle}</span>
+                      {quality && (
+                        <span
+                          className={`badge hz-quality-badge ${quality.passed === false ? 'badge-warning' : ''}`}
+                          title={[
+                            quality.reason,
+                            quality.slopHits?.length ? `命中: ${quality.slopHits.join('、')}` : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' | ')}
+                        >
+                          {typeof quality.score === 'number' ? `文质 ${quality.score.toFixed(2)}` : '已质检'}
+                          {quality.retries && quality.retries > 0 ? ` · 重骰${quality.retries}` : ''}
+                          {quality.slopHits && quality.slopHits.length > 0 ? ` · 腔${quality.slopHits.length}` : ''}
+                        </span>
+                      )}
                       {msg.timestamp && (
                         <span style={{ marginLeft: 'auto' }}>{formatShortTime(msg.timestamp)}</span>
                       )}
                     </div>
+                    {reasoning && (
+                      <details className="hz-reasoning">
+                        <summary>💭 思考过程</summary>
+                        <div className="hz-reasoning-body">{reasoning}</div>
+                      </details>
+                    )}
                     <Markdown text={msg.content} className="msg-body" />
+                    {msg.id && (
+                      <div className="hz-msg-footer">
+                        {swipes.length > 1 && (
+                          <div className="hz-swipe-ctrl">
+                            <button
+                              type="button"
+                              className="hz-mini-btn"
+                              disabled={isStreaming || swipeIdx <= 0}
+                              onClick={() => switchSwipe(msg.id!, swipeIdx - 1)}
+                              title="上一条备选回复"
+                            >
+                              ◀
+                            </button>
+                            <span className="mono">
+                              {swipeIdx + 1}/{swipes.length}
+                            </span>
+                            <button
+                              type="button"
+                              className="hz-mini-btn"
+                              disabled={isStreaming || swipeIdx >= swipes.length - 1}
+                              onClick={() => switchSwipe(msg.id!, swipeIdx + 1)}
+                              title="下一条备选回复"
+                            >
+                              ▶
+                            </button>
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          className="hz-mini-btn"
+                          disabled={isStreaming || branchingId === msg.id}
+                          onClick={() =>
+                            handleBranch(msg.id!, swipes.length > 1 ? swipeIdx : undefined)
+                          }
+                          title="从此处分叉为新会话"
+                        >
+                          {branchingId === msg.id ? '创建中...' : '🌿 分支'}
+                        </button>
+                      </div>
+                    )}
                   </article>
                 )
               }
 
               if (msg.kind === 'character') {
+                const reasoning = extractReasoning(msg)
+                const { swipes, index: swipeIdx } = extractSwipes(msg)
+                const quality = extractMessageQuality(msg)
                 return (
                   <article key={key} className="msg msg-character">
                     <div className="msg-speaker">
@@ -453,11 +581,66 @@ export default function TabletopPage() {
                       <span className="badge badge-info" style={{ padding: '0 6px', fontSize: 10 }}>
                         同伴
                       </span>
+                      {quality && (
+                        <span
+                          className={`badge hz-quality-badge ${quality.passed === false ? 'badge-warning' : ''}`}
+                          title={quality.reason}
+                        >
+                          {typeof quality.score === 'number' ? `文质 ${quality.score.toFixed(2)}` : '已质检'}
+                          {quality.retries && quality.retries > 0 ? ` · 重骰${quality.retries}` : ''}
+                        </span>
+                      )}
                       {msg.timestamp && (
                         <span style={{ marginLeft: 'auto' }}>{formatShortTime(msg.timestamp)}</span>
                       )}
                     </div>
+                    {reasoning && (
+                      <details className="hz-reasoning">
+                        <summary>💭 思考过程</summary>
+                        <div className="hz-reasoning-body">{reasoning}</div>
+                      </details>
+                    )}
                     <Markdown text={msg.content} className="msg-body" />
+                    {msg.id && (
+                      <div className="hz-msg-footer">
+                        {swipes.length > 1 && (
+                          <div className="hz-swipe-ctrl">
+                            <button
+                              type="button"
+                              className="hz-mini-btn"
+                              disabled={isStreaming || swipeIdx <= 0}
+                              onClick={() => switchSwipe(msg.id!, swipeIdx - 1)}
+                              title="上一条备选回复"
+                            >
+                              ◀
+                            </button>
+                            <span className="mono">
+                              {swipeIdx + 1}/{swipes.length}
+                            </span>
+                            <button
+                              type="button"
+                              className="hz-mini-btn"
+                              disabled={isStreaming || swipeIdx >= swipes.length - 1}
+                              onClick={() => switchSwipe(msg.id!, swipeIdx + 1)}
+                              title="下一条备选回复"
+                            >
+                              ▶
+                            </button>
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          className="hz-mini-btn"
+                          disabled={isStreaming || branchingId === msg.id}
+                          onClick={() =>
+                            handleBranch(msg.id!, swipes.length > 1 ? swipeIdx : undefined)
+                          }
+                          title="从此处分叉为新会话"
+                        >
+                          {branchingId === msg.id ? '创建中...' : '🌿 分支'}
+                        </button>
+                      </div>
+                    )}
                   </article>
                 )
               }
@@ -489,6 +672,7 @@ export default function TabletopPage() {
 
             {/* 流式中的消息气泡 */}
             {streaming.map((bubble) => {
+              const hasReasoning = Boolean(bubble.reasoning && bubble.reasoning.trim())
               if (bubble.kind === 'character') {
                 return (
                   <article key={bubble.id} className="msg msg-character">
@@ -498,6 +682,12 @@ export default function TabletopPage() {
                         输入中
                       </span>
                     </div>
+                    {hasReasoning && (
+                      <details className="hz-reasoning" open={!bubble.content}>
+                        <summary>💭 思考过程</summary>
+                        <div className="hz-reasoning-body">{bubble.reasoning}</div>
+                      </details>
+                    )}
                     <Markdown text={bubble.content || ' '} className="msg-body" streaming />
                   </article>
                 )
@@ -508,6 +698,12 @@ export default function TabletopPage() {
                     <span className="msg-speaker-name">{bubble.name || gmTitle}</span>
                     <span>正在叙事...</span>
                   </div>
+                  {hasReasoning && (
+                    <details className="hz-reasoning" open={!bubble.content}>
+                      <summary>💭 思考过程</summary>
+                      <div className="hz-reasoning-body">{bubble.reasoning}</div>
+                    </details>
+                  )}
                   <Markdown text={bubble.content || ' '} className="msg-body" streaming />
                 </article>
               )
@@ -742,6 +938,14 @@ export default function TabletopPage() {
             onClick={() => setSideTab('inspector')}
           >
             检视
+          </button>
+          <button
+            type="button"
+            className={`tab-btn${sideTab === 'humanizer' ? ' active' : ''}`}
+            style={{ padding: '9px 8px', fontSize: 11.5, whiteSpace: 'nowrap' }}
+            onClick={() => setSideTab('humanizer')}
+          >
+            润色
           </button>
         </div>
 
@@ -1808,6 +2012,13 @@ export default function TabletopPage() {
                 </div>
               )}
             </div>
+          )}
+          {sideTab === 'humanizer' && (
+            <HumanizerPanel
+              sessionId={state.session_id}
+              lastReport={state.last_humanizer_report}
+              onSaved={applyHumanizerState}
+            />
           )}
         </div>
 

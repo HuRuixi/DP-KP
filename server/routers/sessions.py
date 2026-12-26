@@ -1,11 +1,13 @@
 """会话路由：CRUD、SSE 流式回合执行、撤销、掷骰与会话 Wiki 管理。"""
 
+import copy
 import json
+import re
 from typing import Any, Dict, Iterator, List, Literal, Optional, Union
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from trpg import (
     CharacterCard,
@@ -20,6 +22,14 @@ from trpg import (
     import_characters_unified,
     roll,
 )
+from trpg.humanizer import (
+    DEFAULT_ANTI_SLOP_RULES,
+    HUMANIZER_PRESETS,
+    HumanizerConfig,
+    apply_preset,
+    detect_model_capabilities,
+    list_humanizer_presets,
+)
 from trpg.session import save_turn_snapshot
 from trpg.pipeline import DefaultPhasePacerController, DefaultTrajectoryController
 from trpg.rules import RULESETS
@@ -31,6 +41,7 @@ from ..deps import (
     get_card_store,
     get_character_library,
     get_client,
+    get_llm_settings,
     get_session_lock,
     get_trpg_store,
     get_user_preset_wikis_dir,
@@ -77,6 +88,9 @@ class CreateSessionRequest(BaseModel):
     seed_wiki: bool = Field(default=False, description="开团时是否生成/融合初始 wiki")
     preset_wiki_id: str = Field(default="", description="可选：开团时导入的预埋基础世界观 Wiki ID")
     import_work_id: str = Field(default="", description="可选：从写作工坊导入的作品 ID")
+    humanizer: Optional[HumanizerConfig] = Field(
+        default=None, description="可选：五层拟人化与反 AI 腔配置"
+    )
 
 
 class PatchSessionRequest(BaseModel):
@@ -94,6 +108,21 @@ class PatchSessionRequest(BaseModel):
     wiki_maintain_interval: Optional[int] = Field(default=None, ge=1, le=50)
     persona: Optional[Persona] = None
     scene: Optional[SceneInfo] = None
+    humanizer: Optional[Dict[str, Any]] = None
+
+
+class SwitchSwipeRequest(BaseModel):
+    """切换消息候选回复（Swipe）请求体。"""
+
+    index: int = Field(..., ge=0, description="目标候选回复索引（从 0 开始）")
+
+
+class BranchSessionRequest(BaseModel):
+    """从指定消息创建会话分支请求体。"""
+
+    message_id: str = Field(..., min_length=1, description="分支起点消息 ID")
+    swipe_index: Optional[int] = Field(default=None, ge=0, description="可选：分支起点使用的候选回复索引")
+    title: Optional[str] = Field(default=None, description="可选：新分支会话标题")
 
 
 class AdversaryControlRequest(BaseModel):
@@ -295,7 +324,93 @@ def _resolve_companions(items: List[Union[str, CharacterCard]]) -> List[Characte
     return cards
 
 
+def _current_humanizer_capabilities() -> Dict[str, Any]:
+    """安全探测当前 LLM 配置的采样与对话能力（绝不读取或返回 API Key）。"""
+    settings = get_llm_settings()
+    caps = detect_model_capabilities(
+        model_id=str(settings.get("model_id") or ""),
+        base_url=str(settings.get("base_url") or ""),
+    )
+    return caps.model_dump()
+
+
+def _deep_merge_dict(base: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, Any]:
+    """递归深合并字典（不修改原对象）。"""
+    merged = copy.deepcopy(base)
+    for key, value in patch.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge_dict(merged[key], value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
+def _validate_humanizer_regex_rules(cfg: HumanizerConfig) -> None:
+    """校验用户自定义正则清洗规则是否都能正确编译。"""
+    for rule in cfg.hygiene.custom_regex_rules:
+        flags = re.IGNORECASE if rule.case_insensitive else 0
+        try:
+            re.compile(rule.pattern, flags)
+        except re.error as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"无效的正则规则「{rule.name or rule.id}」：{exc}",
+            ) from exc
+
+
+def _merge_humanizer_update(base: HumanizerConfig, raw_payload: Dict[str, Any]) -> HumanizerConfig:
+    """合并预设切换与局部 HumanizerConfig 字段并执行校验。"""
+    if not isinstance(raw_payload, dict):
+        raise HTTPException(status_code=400, detail="拟人化配置请求体必须为 JSON 对象")
+
+    working = base
+    preset_raw = raw_payload.get("preset")
+    if isinstance(preset_raw, str) and preset_raw.strip():
+        preset_id = preset_raw.strip()
+        if preset_id in HUMANIZER_PRESETS:
+            working = apply_preset(preset_id, base)
+        elif preset_id != "custom":
+            raise HTTPException(status_code=400, detail=f"未知的拟人化预设：{preset_id}")
+
+    overrides: Dict[str, Any] = {}
+    nested_patch = raw_payload.get("patch")
+    if nested_patch is not None:
+        if not isinstance(nested_patch, dict):
+            raise HTTPException(status_code=400, detail="patch 字段必须为 JSON 对象")
+        overrides = _deep_merge_dict(overrides, nested_patch)
+
+    top_level_extras = {
+        k: v for k, v in raw_payload.items() if k not in ("preset", "patch")
+    }
+    if preset_raw == "custom":
+        top_level_extras["preset"] = "custom"
+    if top_level_extras:
+        overrides = _deep_merge_dict(overrides, top_level_extras)
+
+    merged_data = _deep_merge_dict(working.model_dump(), overrides)
+    try:
+        validated = HumanizerConfig.model_validate(merged_data)
+    except ValidationError as exc:
+        raise HTTPException(status_code=400, detail=f"拟人化配置参数无效：{exc}") from exc
+
+    _validate_humanizer_regex_rules(validated)
+    return validated
+
+
 # -------------------- 会话 CRUD --------------------
+
+
+@router.get("/humanizer/presets")
+def get_humanizer_presets() -> dict:
+    """获取拟人化预设列表、内置反 AI 腔正则规则与当前模型能力画像。
+
+    注意：必须注册在 `GET /{session_id}` 之前，避免 FastAPI 将 `humanizer` 捕获为会话 ID。
+    """
+    return {
+        "presets": list_humanizer_presets(),
+        "default_regex_rules": [r.model_dump() for r in DEFAULT_ANTI_SLOP_RULES],
+        "capabilities": _current_humanizer_capabilities(),
+    }
 
 
 @router.get("")
@@ -382,6 +497,9 @@ def create_session(body: CreateSessionRequest) -> dict:
         except ImportError:
             pass
 
+    humanizer_cfg = body.humanizer or HumanizerConfig()
+    _validate_humanizer_regex_rules(humanizer_cfg)
+
     state = SessionState(
         title=body.title.strip(),
         ruleset=ruleset_id,
@@ -398,6 +516,7 @@ def create_session(body: CreateSessionRequest) -> dict:
         trajectory_enabled=bool(body.trajectory_enabled),
         pacer_enabled=(is_global_pacer_enabled() if body.pacer_enabled is None else bool(body.pacer_enabled)),
         auto_roll=body.auto_roll,
+        humanizer=humanizer_cfg,
         variables=variables,
         wiki=wiki,
     )
@@ -456,6 +575,8 @@ def patch_session(session_id: str, body: PatchSessionRequest) -> dict:
             state.persona = body.persona
         if body.scene is not None:
             state.scene = body.scene
+        if body.humanizer is not None:
+            state.humanizer = _merge_humanizer_update(state.humanizer, body.humanizer)
         get_trpg_store().save_session(state)
         return public_session_payload(state)
     finally:
@@ -603,9 +724,137 @@ def get_session_inspector(session_id: str) -> dict:
         "global_pacer_enabled": is_global_pacer_enabled(),
         "pacer": state.pacer_state.to_public_dict(enabled=bool(state.pacer_enabled and is_global_pacer_enabled())),
         "pacer_prompt": DefaultPhasePacerController().format_dm_context(state),
+        "humanizer": state.humanizer.model_dump(),
+        "last_humanizer_report": state.last_humanizer_report,
         "memory_count": len(state.memory_entries),
         "recent_memories": [m.model_dump() for m in state.memory_entries[-10:]],
     }
+
+
+# -------------------- 五层拟人化 / Swipe / 分支 --------------------
+
+
+@router.get("/{session_id}/humanizer")
+def get_session_humanizer(session_id: str) -> dict:
+    """获取指定会话的拟人化配置、最近一轮质量报告与当前模型能力画像。"""
+    state = _load_session_or_404(session_id)
+    return {
+        "humanizer": state.humanizer.model_dump(),
+        "last_report": state.last_humanizer_report,
+        "capabilities": _current_humanizer_capabilities(),
+        "presets": list_humanizer_presets(),
+        "default_regex_rules": [r.model_dump() for r in DEFAULT_ANTI_SLOP_RULES],
+    }
+
+
+@router.patch("/{session_id}/humanizer")
+def patch_session_humanizer(session_id: str, body: Dict[str, Any]) -> dict:
+    """更新指定会话的拟人化配置（支持 preset 切换与局部深合并，写入撤销快照）。"""
+    lock = get_session_lock(session_id)
+    if not lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="该会话正在处理回合，请稍后再修改拟人化设置。")
+    try:
+        store = get_trpg_store()
+        state = _load_session_or_404(session_id)
+        updated_cfg = _merge_humanizer_update(state.humanizer, body)
+        save_turn_snapshot(state)
+        state.humanizer = updated_cfg
+        store.save_session(state)
+        return {
+            "humanizer": state.humanizer.model_dump(),
+            "state": strip_private_state(state),
+            "capabilities": _current_humanizer_capabilities(),
+        }
+    finally:
+        lock.release()
+
+
+@router.post("/{session_id}/messages/{message_id}/swipe")
+def switch_session_message_swipe(
+    session_id: str,
+    message_id: str,
+    body: SwitchSwipeRequest,
+) -> dict:
+    """切换指定消息的候选回复（Swipe），写入撤销快照并持久化。"""
+    lock = get_session_lock(session_id)
+    if not lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="该会话正在处理回合，请稍后再切换候选回复。")
+    try:
+        store = get_trpg_store()
+        state = _load_session_or_404(session_id)
+        target = next((m for m in state.messages if m.id == message_id), None)
+        if target is None:
+            raise HTTPException(status_code=404, detail=f"未找到消息：{message_id}")
+
+        swipes = (target.meta or {}).get("swipes")
+        if not isinstance(swipes, list) or not swipes:
+            raise HTTPException(status_code=400, detail="该消息没有可切换的候选回复")
+        if body.index < 0 or body.index >= len(swipes):
+            raise HTTPException(
+                status_code=400,
+                detail=f"候选回复索引超出范围：{body.index}（有效范围 0..{len(swipes) - 1}）",
+            )
+
+        save_turn_snapshot(state)
+        session = TRPGSession(state, client=None)  # type: ignore[arg-type]
+        try:
+            msg = session.switch_swipe(message_id, body.index)
+        except KeyError as exc:
+            if state.turn_snapshots:
+                state.turn_snapshots.pop()
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, IndexError) as exc:
+            if state.turn_snapshots:
+                state.turn_snapshots.pop()
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if msg is None:
+            if state.turn_snapshots:
+                state.turn_snapshots.pop()
+            raise HTTPException(status_code=400, detail="无法切换到指定候选回复")
+
+        store.save_session(state)
+        return {
+            "message": msg.model_dump(),
+            "state": strip_private_state(state),
+        }
+    finally:
+        lock.release()
+
+
+@router.post("/{session_id}/branch")
+def branch_session_from_message(session_id: str, body: BranchSessionRequest) -> dict:
+    """从指定消息分叉出独立新会话（源会话只读，新会话完整持久化并登记至索引）。"""
+    lock = get_session_lock(session_id)
+    if not lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="该会话正在处理回合，请稍后再创建分支。")
+    try:
+        store = get_trpg_store()
+        state = _load_session_or_404(session_id)
+        target = next((m for m in state.messages if m.id == body.message_id), None)
+        if target is None:
+            raise HTTPException(status_code=404, detail=f"未找到分支起点消息：{body.message_id}")
+
+        session = TRPGSession(state, client=None)  # type: ignore[arg-type]
+        try:
+            new_state = session.branch_from_message(
+                body.message_id,
+                swipe_index=body.swipe_index,
+                title=body.title,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, IndexError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        # 通过 create_session 分配唯一 ID 并同时写入目录与 index.json
+        store.create_session(new_state)
+        return {
+            "session_id": new_state.session_id,
+            "state": strip_private_state(new_state),
+            "messages": [m.model_dump() for m in new_state.messages],
+        }
+    finally:
+        lock.release()
 
 
 @router.patch("/{session_id}/pacer")

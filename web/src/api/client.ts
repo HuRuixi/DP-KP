@@ -12,8 +12,11 @@ import type {
   ExperimentalFeatures,
   GameClockSummary,
   HealthResponse,
+  HumanizerConfig,
+  HumanizerPresetsResponse,
   LLMSettings,
   LLMSettingsUpdate,
+  ModelCapabilities,
   ModuleDetail,
   ModuleSummary,
   PatchGameClockRequest,
@@ -25,6 +28,7 @@ import type {
   SSEEvent,
   SessionAssetsResponse,
   SessionDetailResponse,
+  SessionHumanizerResponse,
   SessionInspectorResponse,
   SessionPatchRequest,
   SessionSummary,
@@ -204,6 +208,55 @@ export const rollDice = (sessionId: string, notation: string) =>
   request<DiceRollResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/dice`, {
     method: 'POST',
     body: JSON.stringify({ notation }),
+  })
+
+/* ---------- 拟人化润色 / Swipe / 分支 ---------- */
+
+export const getHumanizerPresets = () =>
+  request<HumanizerPresetsResponse>('/api/sessions/humanizer/presets')
+
+export const getSessionHumanizer = (sessionId: string) =>
+  request<SessionHumanizerResponse>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/humanizer`,
+  )
+
+export const patchSessionHumanizer = (
+  sessionId: string,
+  body: { preset?: string; patch?: Partial<HumanizerConfig> } & Partial<HumanizerConfig>,
+) =>
+  request<{
+    humanizer: HumanizerConfig
+    state: SessionDetailResponse['state']
+    capabilities: ModelCapabilities
+  }>(`/api/sessions/${encodeURIComponent(sessionId)}/humanizer`, {
+    method: 'PATCH',
+    body: JSON.stringify(body),
+  })
+
+export const switchMessageSwipe = (
+  sessionId: string,
+  messageId: string,
+  index: number,
+) =>
+  request<{ message: SessionDetailResponse['messages'][number]; state: SessionDetailResponse['state'] }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/swipe`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ index }),
+    },
+  )
+
+export const branchFromMessage = (
+  sessionId: string,
+  body: { message_id: string; swipe_index?: number; title?: string },
+) =>
+  request<{
+    session_id: string
+    state: SessionDetailResponse['state']
+    messages: SessionDetailResponse['messages']
+  }>(`/api/sessions/${encodeURIComponent(sessionId)}/branch`, {
+    method: 'POST',
+    body: JSON.stringify(body),
   })
 
 /* ---------- 重要资产台账、统一游戏时钟与个人终端 ---------- */

@@ -7,6 +7,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 from pydantic import ValidationError
 from writing_assistant import AdversaryUpdate, DeepSeekClient
 
+from .humanizer import HumanizerConfig, TRPGHumanizedClient, sanitize_output
 from .models import (
     AssetUpdate,
     CheckRequest,
@@ -171,43 +172,96 @@ class StreamMarkerFilter:
 
 
 # -------------------- DMAgent --------------------
+def _get_humanizer_cfg(state: SessionState) -> HumanizerConfig:
+    """安全读取会话拟人化配置（兼容不含 humanizer 字段的模拟对象）。"""
+    cfg = getattr(state, "humanizer", None)
+    if isinstance(cfg, HumanizerConfig):
+        return cfg
+    return HumanizerConfig(enabled=False)
+
+
 class DMAgent:
     """DM/KP：输出旁白叙述与确定性补丁（<<<STATE>>> 协议）。"""
 
     def __init__(self, client: DeepSeekClient):
         self.client = client
+        self._humanized = TRPGHumanizedClient(client)
+        self.last_reasoning: str = ""
+        self.last_sanitized_steps: List[str] = []
+
+    def _hclient(self) -> TRPGHumanizedClient:
+        if self._humanized.client is self.client:
+            return self._humanized
+        self._humanized = TRPGHumanizedClient(self.client)
+        return self._humanized
 
     def narrate(
         self,
         state: SessionState,
         messages: Optional[List[Dict[str, str]]] = None,
+        is_ooc: bool = False,
     ) -> SessionPatch:
         """非流式生成本轮旁白与状态补丁（复用同一 <<<STATE>>> 协议）。"""
         prompt_msgs = messages if messages is not None else build_dm_messages(state)
-        raw = self.client.chat_completion(messages=prompt_msgs, temperature=0.8)
+        cfg = _get_humanizer_cfg(state)
+        raw, reasoning = self._hclient().complete(
+            prompt_msgs,
+            config=cfg,
+            default_temperature=0.8,
+        )
         narration, data = split_dm_output(raw)
-        return build_session_patch(narration, data)
+        # 仅净化旁白正文，绝不触碰 <<<STATE>>> JSON 或结构化补丁字段
+        clean_narration, steps = sanitize_output(
+            narration,
+            config=cfg,
+            pc_name=state.persona.name,
+            is_ooc=is_ooc,
+        )
+        self.last_reasoning = reasoning.strip()
+        self.last_sanitized_steps = list(steps)
+        return build_session_patch(clean_narration, data)
 
     def narrate_stream(
         self,
         state: SessionState,
         messages: Optional[List[Dict[str, str]]] = None,
+        is_ooc: bool = False,
     ) -> Iterator[Tuple[str, Any]]:
         """流式生成本轮旁白与补丁。
 
-        逐项产出 ("token", str) 增量文本（已扣留 <<<STATE>>> 及后续 JSON），
+        按需产出 ("reasoning", str) 思考链增量，
+        逐项产出 ("token", str) 正文增量（已扣留 <<<STATE>>> 及后续 JSON），
         最后产出 ("patch", SessionPatch)。
         """
         prompt_msgs = messages if messages is not None else build_dm_messages(state)
+        cfg = _get_humanizer_cfg(state)
+        hclient = self._hclient()
         flt = StreamMarkerFilter()
+        reasoning_parts: List[str] = []
 
-        if hasattr(self.client, "chat_completion_stream"):
-            for chunk in self.client.chat_completion_stream(messages=prompt_msgs, temperature=0.8):
-                out = flt.feed(chunk)
-                if out:
-                    yield ("token", out)
+        if hasattr(self.client, "chat_completion_stream") or hclient._is_real_openai_client():
+            for ev_kind, payload in hclient.stream(
+                prompt_msgs,
+                config=cfg,
+                default_temperature=0.8,
+            ):
+                if ev_kind == "reasoning":
+                    if payload:
+                        reasoning_parts.append(payload)
+                        yield ("reasoning", payload)
+                elif ev_kind == "token":
+                    out = flt.feed(payload)
+                    if out:
+                        yield ("token", out)
         else:
-            raw = self.client.chat_completion(messages=prompt_msgs, temperature=0.8)
+            raw, reasoning = hclient.complete(
+                prompt_msgs,
+                config=cfg,
+                default_temperature=0.8,
+            )
+            if reasoning:
+                reasoning_parts.append(reasoning)
+                yield ("reasoning", reasoning)
             out = flt.feed(raw)
             if out:
                 yield ("token", out)
@@ -216,4 +270,13 @@ class DMAgent:
         if tail:
             yield ("token", tail)
         narration, data = split_dm_output(full_raw)
-        yield ("patch", build_session_patch(narration, data))
+        # 仅净化旁白正文，绝不触碰 <<<STATE>>> JSON 或结构化补丁字段
+        clean_narration, steps = sanitize_output(
+            narration,
+            config=cfg,
+            pc_name=state.persona.name,
+            is_ooc=is_ooc,
+        )
+        self.last_reasoning = "".join(reasoning_parts).strip()
+        self.last_sanitized_steps = list(steps)
+        yield ("patch", build_session_patch(clean_narration, data))

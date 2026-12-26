@@ -489,6 +489,8 @@ export interface PublicSessionState {
   observable_trace?: ObservableSnapshot[]
   pacer_enabled?: boolean
   pacer_state?: Partial<PhasePacerPublicState>
+  humanizer?: HumanizerConfig
+  last_humanizer_report?: HumanizerReport
   assets?: TrackedAsset[]
   asset_seq?: number
   game_clock?: GameClock
@@ -575,6 +577,7 @@ export interface CreateSessionRequest {
   adversary_enabled?: boolean
   trajectory_enabled?: boolean
   pacer_enabled?: boolean
+  humanizer?: Partial<HumanizerConfig>
   auto_roll?: boolean
   seed_wiki?: boolean
   import_work_id?: string
@@ -598,6 +601,7 @@ export interface SessionPatchRequest {
   adversary_enabled?: boolean
   trajectory_enabled?: boolean
   pacer_enabled?: boolean
+  humanizer?: Partial<HumanizerConfig>
   auto_roll?: boolean
   muted?: string[]
   wiki_maintain_interval?: number
@@ -619,6 +623,7 @@ export type TurnAction =
 export type SSEEvent =
   | { type: 'message_start'; id: string; name: string; kind: MessageKind }
   | { type: 'token'; id: string; text: string }
+  | { type: 'reasoning'; id: string; text: string }
   | { type: 'message'; message: ChatMessage }
   | { type: 'check_result'; result: CheckResult }
   | { type: 'check_required'; checks: CheckRequest[] }
@@ -679,4 +684,132 @@ export interface WikiMaintainResponse {
 export interface WikiExportResponse {
   work_id: string
   title: string
+}
+
+/* ---------- 5 层拟人化 / 反 AI 腔系统（Humanizer） ---------- */
+
+export interface ModelCapabilities {
+  is_reasoning_model: boolean
+  supports_prefill: boolean
+  supports_min_p: boolean
+  supports_dry: boolean
+  supports_xtc: boolean
+  supports_logit_bias: boolean
+  supports_frequency_penalty: boolean
+  provider_hint: string
+}
+
+export interface RegexScrubRule {
+  id: string
+  name: string
+  pattern: string
+  replacement: string
+  scope: 'prompt_only' | 'display_only' | 'permanent'
+  min_depth: number
+  max_depth: number | null
+  enabled: boolean
+  case_insensitive: boolean
+  builtin?: boolean
+}
+
+export interface HumanizerPresetItem {
+  id: string
+  label: string
+  description: string
+  overrides: Record<string, unknown>
+}
+
+export interface HumanizerConfig {
+  enabled: boolean
+  preset: 'balanced' | 'literary_cn' | 'gritty_noir' | 'fast_raw' | 'custom'
+  sampling: {
+    temperature: number | null
+    top_p: number | null
+    min_p: number | null
+    frequency_penalty: number | null
+    presence_penalty: number | null
+    dry_multiplier: number
+    dry_base: number
+    dry_allowed_length: number
+    dry_sequence_breakers: string[]
+    xtc_probability: number
+    xtc_threshold: number
+    logit_bias_terms: Record<string, number>
+    extra_params: Record<string, unknown>
+  }
+  framing: {
+    authors_note: string
+    authors_note_depth: number
+    authors_note_interval: number
+    authors_note_role: 'system' | 'user'
+    de_assistant_prose: boolean
+    role_normalization: 'standard' | 'merge' | 'semi' | 'strict' | 'single_transcript'
+    boundary_nudge: string
+    allow_assistant_prefill: boolean
+    assistant_prefill: string
+  }
+  memory: {
+    wiki_timed_effects: boolean
+    wiki_sticky_turns: number
+    wiki_cooldown_turns: number
+    protect_recent_messages: number
+    enable_deterministic_macros: boolean
+  }
+  hygiene: {
+    isolate_reasoning: boolean
+    reinject_recent_reasoning: number
+    anti_godmoding: boolean
+    trim_incomplete_sentence: boolean
+    repair_markdown_storage: boolean
+    anti_slop_regex_enabled: boolean
+    custom_regex_rules: RegexScrubRule[]
+  }
+  cowriting: {
+    enable_swipes: boolean
+    auto_swipe_enabled: boolean
+    auto_swipe_min_chars: number
+    auto_swipe_blacklist: string[]
+    auto_swipe_blacklist_threshold: number
+    auto_swipe_max_retries: number
+    smooth_streaming: boolean
+    smooth_streaming_speed_ms: number
+  }
+}
+
+export interface HumanizerReport {
+  quality?: {
+    passed: boolean
+    reason?: string
+    char_count?: number
+    refusal_hit?: boolean
+    slop_hits?: string[]
+    repetition_ratio?: number
+    score?: number
+  }
+  auto_swipe_attempts?: number
+  sanitized_steps?: string[]
+  authors_note_applied?: boolean
+  authors_note_depth?: number
+  wiki_timed_effects?: {
+    sticky?: string[]
+    cooldown?: string[]
+    new?: string[]
+  }
+  role_normalization?: string
+  scrubbed_history_count?: number
+  [key: string]: unknown
+}
+
+export interface SessionHumanizerResponse {
+  humanizer: HumanizerConfig
+  last_report: HumanizerReport
+  capabilities: ModelCapabilities
+  presets: HumanizerPresetItem[]
+  default_regex_rules?: RegexScrubRule[]
+}
+
+export interface HumanizerPresetsResponse {
+  presets: HumanizerPresetItem[]
+  default_regex_rules: RegexScrubRule[]
+  capabilities: ModelCapabilities
 }
